@@ -2,7 +2,7 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QListWidget,
                            QVBoxLayout, QPushButton, QWidget, QSystemTrayIcon, QMenu,
                            QHBoxLayout, QStackedWidget, QLabel, QTextEdit, QDialog, QLineEdit, QMessageBox, QComboBox, QInputDialog, QFrame, QScrollArea, QCheckBox,
                            QStyledItemDelegate, QStyle, QStyleOptionViewItem, QListView)
-from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QPoint, QRect, QSize, QAbstractNativeEventFilter
+from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QPoint, QRect, QSize, QAbstractNativeEventFilter, QMimeData, QUrl
 from PyQt6.QtGui import QClipboard, QIcon, QKeyEvent, QKeySequence, QShortcut, QColor, QPen, QPalette
 import sys
 import json
@@ -919,9 +919,11 @@ class SearchDialog(QDialog):
                             break
             # 如果源是历史记录，从历史记录中移除
             elif source == "历史记录":
-                if text in self.parent_app.clipboard_history:
-                    self.parent_app.clipboard_history.remove(text)
-                    self.parent_app.save_history()
+                for i, item in enumerate(self.parent_app.clipboard_history):
+                    if self.parent_app._item_to_text(item) == text:
+                        self.parent_app.clipboard_history.pop(i)
+                        self.parent_app.save_history()
+                        break
             
             # 保存更改
             self.parent_app.save_favorites()
@@ -979,7 +981,7 @@ class SearchDialog(QDialog):
                 elif source == "历史记录":
                     # 在历史记录中查找并删除
                     for i, history_text in enumerate(parent.clipboard_history):
-                        if history_text == text:
+                        if parent._item_to_text(history_text) == text:
                             # 从历史记录中删除
                             deleted_item = parent.clipboard_history.pop(i)
                             parent.delete_history.append(deleted_item)
@@ -1653,20 +1655,23 @@ class ClipboardHistoryApp(QMainWindow):
         # 存储剪贴板历史
         self.clipboard_history = []
         
+        # 设置保存文件的路径（剪贴板信号回调里可能会用到，先初始化）
+        self.history_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.clipboard_history.json')
+
         # 获取系统剪贴板
         self.clipboard = QApplication.clipboard()
+
+        # 用「内容签名」而不是纯文本判断剪贴板是否变化，
+        # 这样复制文件（没有文本或文本相同）也能被记录。
+        self.last_clipboard_signature = self._item_signature(self._read_clipboard_item())
+
         self.clipboard.dataChanged.connect(self.on_clipboard_change)
-        
+
         # 设置定时器检查剪贴板变化
         self.timer = QTimer()
         self.timer.timeout.connect(self.check_clipboard)
         self.timer.start(500)  # 每500毫秒检查一次
-        
-        self.last_text = self.clipboard.text()
-        
-        # 设置保存文件的路径
-        self.history_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.clipboard_history.json')
-        
+
         # 加载历史记录
         self.load_history()
         
@@ -1750,8 +1755,13 @@ class ClipboardHistoryApp(QMainWindow):
             if self.stacked_widget.currentIndex() == 0:
                 # 历史记录面板
                 data_list = self.clipboard_history
-                original_text = data_list[current_row]
-                description = ""
+                item = data_list[current_row]
+                original_text = self._item_to_text(item)
+                if self._is_file_history_item(item):
+                    count = len(item.get("paths") or [])
+                    description = "文件" if count == 1 else f"{count} 个文件"
+                else:
+                    description = ""
             else:
                 # 收藏夹面板
                 data_list = self.favorites[self.current_folder]
@@ -1791,35 +1801,112 @@ class ClipboardHistoryApp(QMainWindow):
     
 
 
-    def check_clipboard(self):
-        current_text = self.clipboard.text()
-        if current_text != self.last_text:
-            self.on_clipboard_change()
-            self.last_text = current_text
+    # ---- 历史条目格式（兼容纯文本与文件） ----
+    # 纯文本条目仍是 str；文件条目是 {"type": "files", "paths": [...]}。
+    # 文件条目再次复制时会写入真实的文件（CF_HDROP / text/uri-list），
+    # 因此可以直接粘贴到资源管理器，而不再是一段路径文本。
 
-    def on_clipboard_change(self):
-        text = self.clipboard.text()
+    def _is_file_history_item(self, item):
+        return (isinstance(item, dict) and item.get("type") == "files"
+                and isinstance(item.get("paths"), list))
+
+    def _item_to_text(self, item):
+        """条目的纯文本形式：文件条目为换行分隔的路径，收藏夹字典取其 text。"""
+        if self._is_file_history_item(item):
+            return "\n".join(str(p) for p in item.get("paths") or [])
+        if isinstance(item, dict):
+            return str(item.get("text", "") or "")
+        return "" if item is None else str(item)
+
+    def _item_display_text(self, item):
+        """列表里显示的文本：文件条目加前缀，便于和普通文本区分。"""
+        if self._is_file_history_item(item):
+            return "[文件] " + "  ".join(str(p) for p in item.get("paths") or [])
+        return self._item_to_text(item)
+
+    def _item_signature(self, item):
+        """用于去重的签名：文件按路径列表，文本按内容。"""
+        if self._is_file_history_item(item):
+            return ("files", tuple(item.get("paths") or []))
+        return ("text", self._item_to_text(item))
+
+    def _read_clipboard_item(self):
+        """读取剪贴板，返回文本 str 或文件条目 dict。
+
+        优先识别本地文件（资源管理器复制文件时是 CF_HDROP），
+        这样历史记录记住的是「文件」，而不是一段路径文本。
+        """
+        try:
+            mime = self.clipboard.mimeData()
+            if mime is not None and mime.hasUrls():
+                paths = []
+                for url in mime.urls():
+                    if url.isLocalFile():
+                        path = url.toLocalFile()
+                        if path and path not in paths:
+                            paths.append(path)
+                if paths:
+                    return {"type": "files", "paths": paths}
+        except Exception as e:
+            print(f"读取剪贴板文件信息失败: {e}")
+        try:
+            return self.clipboard.text() or ""
+        except Exception as e:
+            print(f"读取剪贴板文本失败: {e}")
+            return ""
+
+    def _set_clipboard_item(self, item):
+        """把条目写回剪贴板：文件写成真实文件，其余写文本。"""
+        try:
+            if self._is_file_history_item(item):
+                paths = [str(p) for p in (item.get("paths") or [])]
+                mime = QMimeData()
+                mime.setUrls([QUrl.fromLocalFile(p) for p in paths])
+                # 同时带一份路径文本，不支持文件粘贴的程序可以退回粘贴路径
+                mime.setText("\n".join(paths))
+                self.clipboard.setMimeData(mime)
+            else:
+                self.clipboard.setText(self._item_to_text(item))
+            return True
+        except Exception as e:
+            print(f"写入剪贴板失败: {e}")
+            return False
+
+    def check_clipboard(self):
+        item = self._read_clipboard_item()
+        signature = self._item_signature(item)
+        if signature != self.last_clipboard_signature:
+            self.last_clipboard_signature = signature
+            self.on_clipboard_change(item)
+
+    def on_clipboard_change(self, item=None):
+        if item is None:
+            item = self._read_clipboard_item()
+        signature = self._item_signature(item)
+        self.last_clipboard_signature = signature
+
+        text = self._item_to_text(item)
         if text:
             print(f"原始文本: {text}")  # 调试输出
-            # 检查是否已存在于历史记录中
-            if text in self.clipboard_history:
-                # 如果已存在，从原位置移除
-                index = self.clipboard_history.index(text)
-                self.clipboard_history.pop(index)
-                self.history_list.takeItem(index)
-            
+            # 已存在则先从原位置移除（文本按内容、文件按路径列表比对）
+            for i, existing in enumerate(self.clipboard_history):
+                if self._item_signature(existing) == signature:
+                    self.clipboard_history.pop(i)
+                    self.history_list.takeItem(i)
+                    break
+
             # 添加新条目到历史记录开头
-            self.clipboard_history.insert(0, text)
+            self.clipboard_history.insert(0, item)
             # 显示截断后的文本
-            truncated_text = self.truncate_text(text)
+            truncated_text = self.truncate_text(self._item_display_text(item))
             print(f"截断后文本: {truncated_text}")  # 调试输出
             self.history_list.insertItem(0, truncated_text)
-            
+
             # 如果历史记录超过30个，删除多余的条目
             while len(self.clipboard_history) > 30:
                 self.clipboard_history.pop()
                 self.history_list.takeItem(self.history_list.count() - 1)
-            
+
             # 更新编号
             self.update_list_numbers(self.history_list)
             # 保存历史记录
@@ -1830,10 +1917,10 @@ class ClipboardHistoryApp(QMainWindow):
         current_list = self.history_list if self.stacked_widget.currentIndex() == 0 else self.favorites_list
         current_item = current_list.currentItem()
         if current_item:
-            # 使用原始文本而不是截断的文本
-            original_text = (self.clipboard_history if self.stacked_widget.currentIndex() == 0 
-                            else self.favorites[self.current_folder])[current_list.currentRow()]
-            self.clipboard.setText(original_text)
+            # 使用原始内容而不是截断的文本
+            item = (self.clipboard_history if self.stacked_widget.currentIndex() == 0
+                    else self.favorites[self.current_folder])[current_list.currentRow()]
+            self._set_clipboard_item(item)
 
     def clear_history(self):
         self.clipboard_history.clear()
@@ -1848,8 +1935,8 @@ class ClipboardHistoryApp(QMainWindow):
                 with open(self.history_file, 'r', encoding='utf-8') as f:
                     self.clipboard_history = json.load(f)
                     self.history_list.clear()
-                    for text in self.clipboard_history:
-                        truncated_text = self.truncate_text(text)
+                    for item in self.clipboard_history:
+                        truncated_text = self.truncate_text(self._item_display_text(item))
                         self.history_list.addItem(truncated_text)
                     # 更新编号
                     self.update_list_numbers(self.history_list)
@@ -1986,25 +2073,24 @@ class ClipboardHistoryApp(QMainWindow):
             current_row = current_list.currentRow()
             if current_row >= 0:
                 if self.stacked_widget.currentIndex() == 0:
-                    # 从历史记录获取完整文本
-                    original_text = self.clipboard_history[current_row]
+                    # 从历史记录获取完整条目（可能是文本，也可能是文件）
+                    item = self.clipboard_history[current_row]
                     # 从原位置移除
                     self.clipboard_history.pop(current_row)
                     self.history_list.takeItem(current_row)
                     # 插入到顶部
-                    self.clipboard_history.insert(0, original_text)
-                    truncated_text = self.truncate_text(original_text)
+                    self.clipboard_history.insert(0, item)
+                    truncated_text = self.truncate_text(self._item_display_text(item))
                     self.history_list.insertItem(0, truncated_text)
                     # 更新编号
                     self.update_list_numbers(self.history_list)
                     # 保存历史记录
                     self.save_history()
                 else:
-                    # 从收藏夹获取完整文本
+                    # 从收藏夹获取完整条目
                     item = self.favorites[self.current_folder][current_row]
-                    original_text = item["text"] if isinstance(item, dict) else str(item)
-                # 复制到剪贴板
-                self.clipboard.setText(original_text)
+                # 复制到剪贴板：文件条目会重新写入真实文件
+                self._set_clipboard_item(item)
                 # 复制成功后隐藏窗口，回退到系统托盘
                 self.hide()
         # 修改为 Alt+C 快捷键
@@ -2159,34 +2245,37 @@ class ClipboardHistoryApp(QMainWindow):
         current_list = self.history_list if self.stacked_widget.currentIndex() == 0 else self.favorites_list
         current_item = current_list.currentItem()
         if current_item:
-            # 使用原始文本而不是截断的文本
+            # 使用原始内容而不是截断的文本
             current_row = current_list.currentRow()
             if self.stacked_widget.currentIndex() == 0:
-                # 从历史记录中获取
-                original_text = self.clipboard_history[current_row]
+                # 从历史记录中获取（可能是文本，也可能是文件）
+                item = self.clipboard_history[current_row]
             else:
-                # 从收藏夹中获取
-                item = self.favorites[self.current_folder][current_row]
-                original_text = item["text"] if isinstance(item, dict) else str(item)
-            
+                # 从收藏夹中获取，统一成可进历史的文本
+                favorite_item = self.favorites[self.current_folder][current_row]
+                item = (favorite_item if self._is_file_history_item(favorite_item)
+                        else self._item_to_text(favorite_item))
+
             # 无论是从历史记录还是收藏夹，都将内容更新到历史记录顶部
-            if original_text in self.clipboard_history:
-                # 如果已存在，先移除旧的
-                old_index = self.clipboard_history.index(original_text)
-                self.clipboard_history.pop(old_index)
-                self.history_list.takeItem(old_index)
-            
+            signature = self._item_signature(item)
+            for i, existing in enumerate(self.clipboard_history):
+                if self._item_signature(existing) == signature:
+                    self.clipboard_history.pop(i)
+                    self.history_list.takeItem(i)
+                    break
+
             # 插入到顶部
-            self.clipboard_history.insert(0, original_text)
-            truncated_text = self.truncate_text(original_text)
+            self.clipboard_history.insert(0, item)
+            truncated_text = self.truncate_text(self._item_display_text(item))
             self.history_list.insertItem(0, truncated_text)
-            
+
             # 更新编号
             self.update_list_numbers(self.history_list)
             # 保存历史记录
             self.save_history()
-            
-            self.clipboard.setText(original_text)
+
+            # 文件条目会重新写入真实文件，粘贴到资源管理器即为复制文件
+            self._set_clipboard_item(item)
             self.hide()
             QTimer.singleShot(100, lambda: keyboard.send('ctrl+v'))
 
@@ -2438,6 +2527,8 @@ class ClipboardHistoryApp(QMainWindow):
         宽度自动省略（溢出时加“…”），因此这里返回整行文本，条目即可占满
         宽度并尽量多显示内容。max_length 参数仅为兼容旧调用，已不再使用。
         """
+        if not isinstance(text, str):
+            text = self._item_display_text(text)
         return text.replace('\n', ' ').replace('\r', '')
 
 
@@ -2634,10 +2725,10 @@ class ClipboardHistoryApp(QMainWindow):
     def move_to_folder_from_history(self, item, target_folder):
         """移动条目到指定收藏夹"""
         if target_folder in self.favorites:
-            # 获取历史记录中的实际文本内容
+            # 获取历史记录中的实际文本内容（文件条目保存为路径文本）
             current_row = self.history_list.currentRow()
             if 0 <= current_row < len(self.clipboard_history):
-                text = self.clipboard_history[current_row]
+                text = self._item_to_text(self.clipboard_history[current_row])
                 
                 # 确保使用字典格式
                 new_item = {"text": text, "description": ""}
@@ -2774,7 +2865,7 @@ class ClipboardHistoryApp(QMainWindow):
         if current_row < 0 or current_row >= len(self.clipboard_history):
             return
 
-        text = self.clipboard_history[current_row]
+        text = self._item_to_text(self.clipboard_history[current_row])
         self._send_to_memory(text)
 
     def upload_selected_memory_to_cloud(self):
@@ -3045,7 +3136,7 @@ class ClipboardHistoryApp(QMainWindow):
     def edit_history_item(self, row):
         """编辑历史条目的内容"""
         if 0 <= row < len(self.clipboard_history):
-            original_text = self.clipboard_history[row]
+            original_text = self._item_to_text(self.clipboard_history[row])
             dialog = EditItemDialog(self, text=original_text)
             
             if dialog.exec() == QDialog.DialogCode.Accepted:
@@ -3085,8 +3176,8 @@ class ClipboardHistoryApp(QMainWindow):
             if scope in ["全部", "历史记录"]:
                 print("搜索历史记录...")  # 调试输出
                 for i, item in enumerate(self.clipboard_history):
-                    text = str(item)  # 确保是字符串
-                    
+                    text = self._item_to_text(item)  # 文件条目取路径文本
+
                     if self.match_text(text, "", search_text, use_regex, case_sensitive, whole_word):
                         results.append(("历史记录", text, ""))
             
