@@ -39,14 +39,19 @@ class MainActivity : AppCompatActivity() {
     )
     private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
     private lateinit var folderAdapter: ArrayAdapter<String>
+    private lateinit var urlAdapter: ArrayAdapter<String>
 
     private var folders: MutableList<Folder> = mutableListOf()
     private var currentFolderName: String? = null
     private var busy = false
     private var ignoreSpinnerEvents = false
 
-    // 默认填上你的 Worker 地址，可在登录框里修改。
-    private val defaultUrl = "https://clipboard-fav-worker.mybrowser.workers.dev"
+    // 登录时可选的只读 Worker 地址。
+    private val presetUrls = listOf(
+        "https://clipboard-fav-worker.mybrowser.workers.dev",
+        "https://pyime.mybrowser.workers.dev"
+    )
+    private val defaultUrl = presetUrls[0]
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,6 +60,11 @@ class MainActivity : AppCompatActivity() {
 
         binding.recyclerView.layoutManager = LinearLayoutManager(this)
         binding.recyclerView.adapter = adapter
+
+        urlAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, mutableListOf())
+        urlAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        binding.urlSpinner.adapter = urlAdapter
+        urlAdapter.addAll(presetUrls)
 
         folderAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, mutableListOf())
         folderAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
@@ -87,7 +97,7 @@ class MainActivity : AppCompatActivity() {
         binding.addItemButton.setOnClickListener { showEditItemDialog(null) }
         binding.searchInput.doOnTextChanged { _, _, _, _ -> updateList() }
 
-        binding.urlInput.setText(prefs.getString(KEY_URL, defaultUrl) ?: defaultUrl)
+        selectUrl(prefs.getString(KEY_URL, defaultUrl) ?: defaultUrl)
         binding.userInput.setText(prefs.getString(KEY_USER, "") ?: "")
 
         if (hasValidToken()) {
@@ -102,6 +112,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun currentUrl(): String = prefs.getString(KEY_URL, defaultUrl) ?: defaultUrl
 
+    /** 选中 [url]；不在预设列表里时（如旧版本保存的自定义地址）临时加入以便兼容。 */
+    private fun selectUrl(url: String) {
+        val normalized = ClipboardApi.normalizeUrl(url)
+        var idx = urlAdapter.getPosition(normalized)
+        if (idx < 0) {
+            urlAdapter.add(normalized)
+            idx = urlAdapter.getPosition(normalized)
+        }
+        binding.urlSpinner.setSelection(idx)
+    }
+
+    private fun selectedUrl(): String =
+        binding.urlSpinner.selectedItem as? String ?: defaultUrl
+
     private fun currentToken(): String = prefs.getString(KEY_TOKEN, "") ?: ""
 
     private fun hasValidToken(): Boolean {
@@ -115,11 +139,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun doLogin() {
-        val rawUrl = binding.urlInput.text.toString().trim()
+        val rawUrl = selectedUrl().trim()
         val user = binding.userInput.text.toString().trim()
         val pass = binding.passInput.text.toString()
         if (rawUrl.isEmpty() || user.isEmpty() || pass.isEmpty()) {
-            showLoginError("请填写 Worker 地址、账号和密码")
+            showLoginError("请选择 Worker 地址并填写账号和密码")
             return
         }
         val url = ClipboardApi.normalizeUrl(rawUrl)
@@ -171,7 +195,7 @@ class MainActivity : AppCompatActivity() {
         binding.searchInput.setText("")
         binding.passInput.setText("")
         binding.userInput.setText(prefs.getString(KEY_USER, "") ?: "")
-        binding.urlInput.setText(prefs.getString(KEY_URL, defaultUrl) ?: defaultUrl)
+        selectUrl(prefs.getString(KEY_URL, defaultUrl) ?: defaultUrl)
         showLogin()
     }
 
@@ -208,6 +232,7 @@ class MainActivity : AppCompatActivity() {
         binding.foldersButton.isEnabled = !value
         binding.addItemButton.isEnabled = !value
         binding.folderSpinner.isEnabled = !value
+        binding.urlSpinner.isEnabled = !value
     }
 
     /**

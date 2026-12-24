@@ -35,14 +35,18 @@
                 android:textColor="?attr/colorOnSurfaceVariant"
                 android:textSize="14sp" />
 
-            <EditText
-                android:id="@+id/urlInput"
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Worker 地址（只读，点击选择）"
+                android:textColor="?attr/colorOnSurfaceVariant"
+                android:textSize="13sp" />
+
+            <Spinner
+                android:id="@+id/urlSpinner"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:hint="Worker 地址（https://...）"
-                android:inputType="textUri"
-                android:maxLines="1"
-                android:textSize="15sp" />
+                android:minHeight="48dp" />
 
             <EditText
                 android:id="@+id/userInput"
