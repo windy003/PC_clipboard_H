@@ -281,31 +281,15 @@ async function listFolders(db, userId) {
   return (res.results || []).map((r) => ({ name: r.name, count: r.count || 0 }));
 }
 
-/** 只增不减的「记忆」夹：保存其它收藏夹时绝不能被清掉。 */
-const MEMORY_FOLDER = "记忆";
-
 async function saveFavorites(db, userId, favorites) {
   await ensureSchema(db);
 
-  // 「记忆」夹：客户端用 /append 只追加、在线端消费后删除，不参与整包覆盖。
-  // 因此这里的全量 DELETE 必须排除它，否则每次保存其它收藏夹都会把
-  // 云端尚未被安卓端取走的记忆一并抹掉（数据丢失）。
-  const memoryRow = await db
-    .prepare("SELECT name FROM folders WHERE user_id = ? AND name = ?")
-    .bind(userId, MEMORY_FOLDER)
-    .first();
-
   const stmts = [
-    db
-      .prepare("DELETE FROM favorites WHERE user_id = ? AND folder <> ?")
-      .bind(userId, MEMORY_FOLDER),
-    db
-      .prepare("DELETE FROM folders WHERE user_id = ? AND name <> ?")
-      .bind(userId, MEMORY_FOLDER),
+    db.prepare("DELETE FROM favorites WHERE user_id = ?").bind(userId),
+    db.prepare("DELETE FROM folders WHERE user_id = ?").bind(userId),
   ];
 
-  // 即使客户端误传了「记忆」，也忽略它，避免整包覆盖把线上记忆改成旧快照
-  const folderNames = Object.keys(favorites).filter((name) => name !== MEMORY_FOLDER);
+  const folderNames = Object.keys(favorites);
   folderNames.forEach((name, pos) => {
     stmts.push(
       db
@@ -336,71 +320,7 @@ async function saveFavorites(db, userId, favorites) {
     });
   }
 
-  // 保留下来的「记忆」夹排到末尾，与 /append 新建收藏夹时的顺序一致
-  if (memoryRow) {
-    stmts.push(
-      db
-        .prepare("UPDATE folders SET position = ? WHERE user_id = ? AND name = ?")
-        .bind(folderNames.length, userId, MEMORY_FOLDER)
-    );
-  }
-
   await db.batch(stmts);
-}
-
-/**
- * 把若干条目「只追加」到指定收藏夹（不删除任何已有数据）。
- *
- * 用于「记忆」出箱模式：PC 端推送成功后会清空本地，云端只增不减，交由安卓 app
- * 独立处理。与全量覆盖的 saveFavorites 不同，这里绝不 DELETE。
- */
-async function appendFavorites(db, userId, folder, entries) {
-  await ensureSchema(db);
-  if (!folder || !Array.isArray(entries) || entries.length === 0) return 0;
-
-  // 确保收藏夹存在于 folders 表（新建时排到末尾；已存在则忽略，position 不变）
-  const folderPosRow = await db
-    .prepare("SELECT COALESCE(MAX(position), -1) + 1 AS pos FROM folders WHERE user_id = ?")
-    .bind(userId)
-    .first();
-  await db
-    .prepare("INSERT OR IGNORE INTO folders (user_id, name, position) VALUES (?, ?, ?)")
-    .bind(userId, folder, folderPosRow ? folderPosRow.pos : 0)
-    .run();
-
-  // 取该收藏夹当前最大 position，新条目顺延，保持先进先出的顺序
-  const maxRow = await db
-    .prepare(
-      "SELECT COALESCE(MAX(position), -1) AS maxpos FROM favorites WHERE user_id = ? AND folder = ?"
-    )
-    .bind(userId, folder)
-    .first();
-  let pos = (maxRow ? maxRow.maxpos : -1) + 1;
-
-  const stmts = [];
-  for (const entry of entries) {
-    let text = "";
-    let desc = "";
-    if (entry && typeof entry === "object") {
-      text = entry.text != null ? String(entry.text) : "";
-      desc = entry.description != null ? String(entry.description) : "";
-    } else {
-      text = String(entry);
-    }
-    if (!text) continue;
-    stmts.push(
-      db
-        .prepare(
-          "INSERT INTO favorites (user_id, folder, text, description, position) " +
-            "VALUES (?, ?, ?, ?, ?)"
-        )
-        .bind(userId, folder, text, desc, pos)
-    );
-    pos += 1;
-  }
-  if (stmts.length === 0) return 0;
-  await db.batch(stmts);
-  return stmts.length;
 }
 
 // ---------- 请求处理 ----------
@@ -502,19 +422,6 @@ export default {
         }
         await saveFavorites(env.DB, userId, favorites);
         return json({ ok: true });
-      }
-
-      if (url.pathname === "/append") {
-        // 只往某个收藏夹追加条目，不触碰其它数据。body: { folder, entries: [{text, description}] }
-        const body = await readJsonBody(request);
-        const folder =
-          body && typeof body.folder === "string" && body.folder ? body.folder : null;
-        const entries = body && Array.isArray(body.entries) ? body.entries : null;
-        if (!folder || !entries) {
-          return json({ ok: false, error: "缺少 folder 或 entries" }, 400);
-        }
-        const count = await appendFavorites(env.DB, userId, folder, entries);
-        return json({ ok: true, count });
       }
 
       if (url.pathname === "/delete") {

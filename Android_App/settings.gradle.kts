@@ -13,5 +13,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "ClipboardViewer"
+rootProject.name = "ClipboardFavorites"
 include(":app")

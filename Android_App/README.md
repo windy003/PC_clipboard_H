@@ -1,50 +1,50 @@
-# 收藏夹查看器（Android）
+# 收藏夹管理（Android）
 
-查看剪贴板收藏夹的安卓 app：登录云端账号后，从 Cloudflare Worker 拉取你的
-收藏夹数据并显示，带一个「刷新」按钮。
+登录 PC 端同一个云端账号后，对收藏夹内容进行增删改查的安卓 app。
 
-## 它是怎么读数据的（重要）
+## 数据流
 
-**安卓不会、也无法直接读取 Cloudflare D1 的 `.db` 文件** —— D1 是云端 SQLite，
-不对外提供可下载的数据库文件。本 app 和 PC 端一样，通过 Worker 的 HTTP 接口取数：
+与 PC 端一致，通过 Cloudflare Worker 的 HTTP 接口读写收藏夹：
 
 ```
-登录(账号+密码) ──POST /login──▶ Worker 返回 JWT token
-                                      │
-刷新 ──POST /load (带 token)──▶ Worker 校验 token，返回该账号的收藏夹 JSON
+登录 (账号+密码) ──POST /login──▶ 返回 JWT token
+读取         ──POST /load  (带 token)──▶ 返回全部收藏夹和条目
+保存         ──POST /save  (带 token)──▶ 全量替换收藏夹
+删除单条     ──POST /delete (带 token)──▶ 按条目 id 删除
 ```
 
-APK 里**不含任何密钥**，token 是登录后动态获取、存在 app 私有空间
-（SharedPreferences）的。
+APK 里**不含任何密钥**，token 登录后动态获取，存在 app 私有空间
+（SharedPreferences），过期后需重新登录。
 
 ## 功能
 
-- 首次打开：填 Worker 地址（已预填）、账号、密码，点「登录」。
-- 登录后：自动拉取并按收藏夹分组显示；token 缓存在本地，下次打开免登录。
-- **刷新按钮**：重新拉取最新数据。
-- 登出：清除本地 token，回到登录页。
+- **登录**：填写 Worker 地址（已预填）、账号、密码；token 有效时下次打开免登录。
+- **查**：下拉切换收藏夹；搜索框按内容/描述过滤当前收藏夹；「刷新」重新拉取。
+- **增**：底部「新增条目」向当前收藏夹添加内容与描述；「管理收藏夹 → 新建收藏夹」。
+- **改**：点击条目编辑内容和描述；长按条目可复制、移动到其他收藏夹；
+  「管理收藏夹」可重命名当前收藏夹。
+- **删**：长按条目删除；「管理收藏夹 → 删除当前收藏夹」。
+- **登出**：清除本地 token，回到登录页。
 
-## 如何构建
-
-用 **Android Studio** 打开本目录（`Android_App`）即可：
-
-1. Android Studio → File → Open → 选择 `Android_App` 文件夹。
-2. 首次会自动 Gradle Sync、下载依赖（需联网）。
-3. 连上手机（开启 USB 调试）或开模拟器，点 ▶ Run。
-
-> 注意：仓库里没有放 Gradle Wrapper 的二进制 `gradle-wrapper.jar`。Android Studio
-> 打开时会自动补全；若用命令行构建，先在本目录执行一次 `gradle wrapper`
-> （需本机装有 Gradle），之后再用 `./gradlew assembleDebug`。
+所有修改都会先重新拉取云端最新数据再提交，尽量避免覆盖其它设备的改动。
 
 ## 配置
 
-- 默认 Worker 地址写在 `MainActivity.kt` 的 `defaultUrl`，可在登录框里直接改。
-- 账号用 PC 端注册过的同一个（数据按账号隔离，登录哪个看哪个的收藏夹）。
+- 默认 Worker 地址在 `MainActivity.kt` 的 `defaultUrl`，登录页可直接修改。
+- 账号使用 PC 端已注册的账号（数据按账号隔离）。
 
-## 关于网络
+## 构建
 
-请求已带浏览器 User-Agent，避免被 Cloudflare 边缘以「机器人」拦截（错误码 1010）。
-如果你的手机网络访问 `workers.dev` 需要代理/VPN，请确保设备能正常访问该域名。
+用 **Android Studio** 打开本目录（`Android_App`）即可：File → Open → 选择文件夹 →
+Gradle Sync → Run。
+
+命令行构建（需本机有 Gradle 8.7+ 与 Android SDK）：
+
+```
+./gradlew assembleDebug
+```
+
+APK 输出在 `app/build/outputs/apk/debug/app-debug.apk`。
 
 ## 技术栈
 

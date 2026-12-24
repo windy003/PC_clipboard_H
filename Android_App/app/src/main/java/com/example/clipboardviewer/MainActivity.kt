@@ -1,371 +1,634 @@
 package com.example.clipboardviewer
 
-import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.os.Environment
-import android.provider.Settings
 import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.EditText
 import android.widget.Toast
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
+import androidx.core.widget.doOnTextChanged
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.example.clipboardviewer.databinding.ActivityMainBinding
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 主界面：只显示本地「已发布」条目。
+ * 收藏夹管理主界面：
+ *  - 登录后从 Worker 拉取当前账号的全部收藏夹；
+ *  - 切换收藏夹、搜索条目（查）；
+ *  - 新增 / 编辑 / 移动 / 删除条目，新建 / 重命名 / 删除收藏夹（增删改）。
  *
- * 数据流（云端界面已取消，云端数据自动落地）：
- *  1. 云端 Worker 有数据时（小部件每分钟检查 / 本页刷新），自动转存到
- *     local_3_days_later.txt 并从云端删除（CloudSync）；
- *  2. 每天 8:00 把满 3 天的条目移入 ready_to_release.txt，并按
- *     「8小时 / 条目数」的间隔在 8:00-16:00 之间排程（ReleaseStore）；
- *  3. 本页只显示发布时间已到的条目。左滑删除，右滑重新延后 3 天。
- *
- * 登录只为给自动同步提供云端 token，登录后界面上没有云端内容。
+ * 所有修改操作都会先重新拉取云端最新数据，再整包提交 /save，
+ * 避免用本地旧快照覆盖其它设备刚做的修改。
  */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
-    private val adapter = FavAdapter { item -> confirmDelete(item) }
-
+    private val adapter = FavAdapter(
+        onClick = { row -> showEditItemDialog(row.item) },
+        onLongClick = { row -> showItemActions(row.item) }
+    )
     private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
+    private lateinit var folderAdapter: ArrayAdapter<String>
 
-    // 默认填上你的 Worker 地址，按需修改。
+    private var folders: MutableList<Folder> = mutableListOf()
+    private var currentFolderName: String? = null
+    private var busy = false
+    private var ignoreSpinnerEvents = false
+
+    // 默认填上你的 Worker 地址，可在登录框里修改。
     private val defaultUrl = "https://clipboard-fav-worker.mybrowser.workers.dev"
-
-    // Android 10 及以下：运行时申请写外部存储权限
-    private val requestWritePermission =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) toast("已授予存储权限，请重新操作") else toast("未授予存储权限，无法写入")
-            updatePermissionBanner()
-        }
-
-    // 记录上次已知的权限状态，用于从「设置」返回时检测是否刚刚被授权
-    private var lastKnownHasPermission = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        // 一次性把旧位置 /1/*.txt 搬到 /1/clipboard_to_remember/（幂等，无权限时下次补搬）
-        try {
-            StoreMigration.migrateIfNeeded()
-        } catch (e: Exception) {
-            // 迁移失败不阻塞启动，下次再试
-        }
-
         binding.recyclerView.layoutManager = LinearLayoutManager(this)
         binding.recyclerView.adapter = adapter
-        attachSwipe()
 
-        binding.urlInput.setText(prefs.getString(KEY_URL, defaultUrl))
-        binding.userInput.setText(prefs.getString(KEY_USER, ""))
+        folderAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, mutableListOf())
+        folderAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        binding.folderSpinner.adapter = folderAdapter
+        binding.folderSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (ignoreSpinnerEvents) return
+                val name = folders.getOrNull(position)?.name ?: return
+                if (name != currentFolderName) {
+                    currentFolderName = name
+                    updateList()
+                }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
 
         binding.loginButton.setOnClickListener { doLogin() }
-        binding.refreshButton.setOnClickListener { refresh() }
-        binding.logoutButton.setOnClickListener { logout() }
-        binding.trashButton.setOnClickListener { openTrash() }
-        binding.permissionBanner.setOnClickListener { ensureStoragePermission() }
+        binding.passInput.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                doLogin()
+                true
+            } else {
+                false
+            }
+        }
+        binding.refreshButton.setOnClickListener { loadData() }
+        binding.logoutButton.setOnClickListener { confirmLogout() }
+        binding.foldersButton.setOnClickListener { showFolderMenu() }
+        binding.addItemButton.setOnClickListener { showEditItemDialog(null) }
+        binding.searchInput.doOnTextChanged { _, _, _, _ -> updateList() }
 
-        lastKnownHasPermission = hasStoragePermission()
+        binding.urlInput.setText(prefs.getString(KEY_URL, defaultUrl) ?: defaultUrl)
+        binding.userInput.setText(prefs.getString(KEY_USER, "") ?: "")
 
         if (hasValidToken()) {
             showContent()
-            refresh()
+            loadData()
         } else {
             showLogin()
         }
-
-        maybeRequestStoragePermission()
-    }
-
-    /** 从小部件再次进入时刷新一遍。 */
-    override fun onNewIntent(intent: Intent?) {
-        super.onNewIntent(intent)
-        if (hasValidToken()) refresh()
-    }
-
-    /** 从「设置」页返回时会走这里：检测权限是否刚被授予，是则自动补一次同步。 */
-    override fun onResume() {
-        super.onResume()
-        val nowHas = hasStoragePermission()
-        updatePermissionBanner()
-        if (nowHas && !lastKnownHasPermission && hasValidToken()) {
-            toast("已获得权限，正在补一次同步…")
-            refresh()
-        }
-        lastKnownHasPermission = nowHas
     }
 
     // ---------- 登录态 ----------
+
+    private fun currentUrl(): String = prefs.getString(KEY_URL, defaultUrl) ?: defaultUrl
+
+    private fun currentToken(): String = prefs.getString(KEY_TOKEN, "") ?: ""
+
     private fun hasValidToken(): Boolean {
-        val token = prefs.getString(KEY_TOKEN, "") ?: ""
+        val token = currentToken()
         val exp = prefs.getLong(KEY_EXP, 0L)
         return token.isNotEmpty() && System.currentTimeMillis() / 1000 < exp - 60
     }
 
+    private fun clearLoginState() {
+        prefs.edit().remove(KEY_TOKEN).remove(KEY_EXP).apply()
+    }
+
     private fun doLogin() {
-        val url = binding.urlInput.text.toString().trim()
+        val rawUrl = binding.urlInput.text.toString().trim()
         val user = binding.userInput.text.toString().trim()
         val pass = binding.passInput.text.toString()
-        if (url.isEmpty() || user.isEmpty() || pass.isEmpty()) {
-            toast("请填写地址、账号和密码")
+        if (rawUrl.isEmpty() || user.isEmpty() || pass.isEmpty()) {
+            showLoginError("请填写 Worker 地址、账号和密码")
             return
         }
-        setLoading(true)
-        showError(null)
-        lifecycleScope.launch {
+        val url = ClipboardApi.normalizeUrl(rawUrl)
+        launchNetwork(onError = { msg -> showLoginError("登录失败：$msg") }) {
+            val (token, exp) = withContext(Dispatchers.IO) {
+                ClipboardApi.login(url, user, pass)
+            }
+            prefs.edit()
+                .putString(KEY_URL, url)
+                .putString(KEY_USER, user)
+                .putString(KEY_TOKEN, token)
+                .putLong(KEY_EXP, exp)
+                .apply()
+            binding.passInput.setText("")
+            binding.loginError.visibility = View.GONE
+            showContent()
             try {
-                val (token, exp) = withContext(Dispatchers.IO) {
-                    ClipboardApi.login(url, user, pass)
+                val loaded = withContext(Dispatchers.IO) { ClipboardApi.loadAll(url, token) }
+                folders = loaded.toMutableList()
+                bindFolders(null)
+            } catch (e: ApiException) {
+                if (e.code == 401) {
+                    clearLoginState()
+                    showLogin()
+                    showLoginError("登录已过期，请重新登录")
+                } else {
+                    showContentError("登录成功，但加载收藏夹失败：${e.message}")
                 }
-                prefs.edit()
-                    .putString(KEY_URL, ClipboardApi.normalizeUrl(url))
-                    .putString(KEY_USER, user)
-                    .putString(KEY_TOKEN, token)
-                    .putLong(KEY_EXP, exp)
-                    .apply()
-                binding.passInput.setText("")
-                showContent()
-                refresh()
             } catch (e: Exception) {
-                showError("登录失败：${e.message}")
-            } finally {
-                setLoading(false)
+                showContentError("登录成功，但加载收藏夹失败：${e.message ?: "未知错误"}")
             }
         }
     }
 
-    private fun logout() {
-        prefs.edit().remove(KEY_TOKEN).remove(KEY_EXP).apply()
-        adapter.submit(emptyList())
-        showLogin()
-    }
-
-    // ---------- 刷新：云端转存 + 每日检查 + 重新读取本地清单 ----------
-    private fun refresh() {
-        if (!hasValidToken()) {
-            toast("登录已过期，请重新登录")
-            logout()
-            return
-        }
-        setLoading(true)
-        showError(null)
-        lifecycleScope.launch {
-            // 1) 云端有数据则转存到本地（网络 IO，放后台线程）
-            val moved = withContext(Dispatchers.IO) {
-                try {
-                    CloudSync.syncOnce(this@MainActivity)
-                } catch (e: Exception) {
-                    0
-                }
-            }
-            if (moved > 0) toast("已从云端转存 $moved 条到本地")
-            // 2) 每日 8:00 检查（幂等）+ 显示本地清单
-            setLoading(false)
-            loadLocalData()
-        }
-    }
-
-    // ---------- 滑动手势：左滑移入垃圾箱 / 右滑重新延后3天 ----------
-    private fun attachSwipe() {
-        SwipeUi.attach(
-            recyclerView = binding.recyclerView,
-            adapter = adapter,
-            leftLabel = "删除",       // 左滑：移入垃圾箱
-            rightLabel = "延后3天",   // 右滑：重新等 3 天
-            onLeft = { item -> moveToTrash(item.id, item.text) },
-            onRight = { item -> snoozeLocal(item.id, item.text) },
-        )
-    }
-
-    // ---------- 本地清单 ----------
-    /**
-     * 先跑每日 8:00 检查（幂等：满 3 天的条目移入待发布清单并排程），
-     * 再只显示「发布时间已到」的条目。
-     */
-    private fun loadLocalData() {
-        showError(null)
-        try {
-            ReleaseStore.runDailyCheck(this)
-        } catch (e: Exception) {
-            // 无权限等：忽略，下面读取时会再报错
-        }
-        try {
-            TrashStore.purgeExpired()   // 清理垃圾箱中超过 1 天的条目
-        } catch (e: Exception) {
-            // 无权限等：忽略
-        }
-        val entries = try {
-            ReleaseStore.readEntries()
-        } catch (e: Exception) {
-            showError("读取本地文件失败：${e.message}")
-            emptyList()
-        }
-        val now = System.currentTimeMillis()
-        val released = entries.filter { now >= it.releaseAt }   // 已发布，显示
-        val pending = entries.size - released.size               // 已排程未到时间，隐藏
-        val waiting3 = try {
-            LocalStore.readLines().size                          // 还没满 3 天的条目
-        } catch (e: Exception) {
-            0
-        }
-
-        // 把「已发布」条目数推送到桌面「剪贴板本地」小部件，并让其计时器归零
-        LocalWidgetProvider.pushCountFromApp(this, released.size)
-
-        val rows = mutableListOf<Row>()
-        rows.add(Row.Header("已发布  (${released.size})"))
-        for (e in released) {
-            // 界面上只显示内容，不显示时间戳（时间戳仅保留在 txt 文件中）
-            rows.add(Row.Item(e.index, e.text, ""))        // id = 文件行索引，用于删除/延后
-        }
-        adapter.submit(rows)
-
-        val parts = mutableListOf("已发布 ${released.size} 条")
-        if (pending > 0) parts.add("$pending 条待发布")
-        if (waiting3 > 0) parts.add("$waiting3 条等待满3天")
-        binding.statusText.text = parts.joinToString("，")
-        showError(if (released.isEmpty()) "暂时没有已发布的条目" else null)
-    }
-
-    /** 把已发布条目重新延后 3 天：从待发布清单删掉，再写回「3天后」清单（带当前时间戳）。 */
-    private fun snoozeLocal(index: Int, text: String) {
-        if (!ensureStoragePermission()) return
-        try {
-            ReleaseStore.deleteAt(index)
-            LocalStore.append(text)
-            toast("已延后到 3 天后")
-            loadLocalData()
-        } catch (e: Exception) {
-            showError("操作失败：${e.message}")
-        }
-    }
-
-    /** 把待发布清单第 index 行移入垃圾箱（从 ready_to_release.txt 删除，写入 trash.txt）。 */
-    private fun moveToTrash(index: Int, text: String) {
-        if (!ensureStoragePermission()) return
-        try {
-            TrashStore.append(text)
-            ReleaseStore.deleteAt(index)
-            toast("已移入垃圾箱")
-            loadLocalData()
-        } catch (e: Exception) {
-            showError("删除失败：${e.message}")
-        }
-    }
-
-    /** 长按条目：确认后移入垃圾箱。 */
-    private fun confirmDelete(item: Row.Item) {
-        val preview = if (item.text.length > 100) item.text.substring(0, 100) + "…" else item.text
+    private fun confirmLogout() {
         AlertDialog.Builder(this)
-            .setTitle("移入垃圾箱")
-            .setMessage(preview)
-            .setPositiveButton("移入垃圾箱") { _, _ -> moveToTrash(item.id, item.text) }
+            .setTitle("登出")
+            .setMessage("确定退出当前账号吗？")
+            .setPositiveButton("登出") { _, _ -> logout() }
             .setNegativeButton("取消", null)
             .show()
     }
 
-    /** 打开垃圾箱界面。 */
-    private fun openTrash() {
-        startActivity(Intent(this, TrashActivity::class.java))
+    private fun logout() {
+        clearLoginState()
+        folders = mutableListOf()
+        currentFolderName = null
+        adapter.submit(emptyList())
+        binding.searchInput.setText("")
+        binding.passInput.setText("")
+        binding.userInput.setText(prefs.getString(KEY_USER, "") ?: "")
+        binding.urlInput.setText(prefs.getString(KEY_URL, defaultUrl) ?: defaultUrl)
+        showLogin()
     }
 
-    // ---------- 外部存储写权限 ----------
-    private fun hasStoragePermission(): Boolean =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Environment.isExternalStorageManager()
-        } else {
-            ContextCompat.checkSelfPermission(
-                this, Manifest.permission.WRITE_EXTERNAL_STORAGE
-            ) == PackageManager.PERMISSION_GRANTED
-        }
-
-    /** 确保有写外部存储权限；没有则发起申请并返回 false（用户授权后需重新操作）。 */
-    private fun ensureStoragePermission(): Boolean {
-        if (hasStoragePermission()) return true
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            toast("需要「所有文件访问」权限才能写入外部存储，请在设置中开启后重试")
-            try {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                        Uri.parse("package:$packageName")
-                    )
-                )
-            } catch (e: Exception) {
-                startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-            }
-        } else {
-            requestWritePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-        }
-        return false
+    private fun onSessionExpired() {
+        clearLoginState()
+        folders = mutableListOf()
+        currentFolderName = null
+        adapter.submit(emptyList())
+        showLogin()
+        showLoginError("登录已过期，请重新登录")
     }
 
-    /**
-     * 启动时若缺少权限主动弹窗提醒（而不是等用户手动滑动才发现）。
-     * 云端「记忆」夹的自动转存（CloudSync）依赖这个权限，缺失时会静默不同步、且没有任何提示，
-     * 所以必须在这里主动引导，否则用户根本发现不了为什么记忆一直下载不下来。
-     */
-    private fun maybeRequestStoragePermission() {
-        updatePermissionBanner()
-        if (hasStoragePermission()) return
-        AlertDialog.Builder(this)
-            .setTitle("需要「所有文件访问」权限")
-            .setMessage("云端「记忆」夹的内容要靠这个权限才能自动转存到本地，不开启的话会一直同步不下来，也不会有任何提示。")
-            .setPositiveButton("去开启") { _, _ -> ensureStoragePermission() }
-            .setNegativeButton("暂不", null)
-            .show()
-    }
+    // ---------- 界面切换 / 通用网络任务 ----------
 
-    /** 权限缺失时常驻显示顶部提示条，点击可直接跳转设置。 */
-    private fun updatePermissionBanner() {
-        binding.permissionBanner.visibility = if (hasStoragePermission()) View.GONE else View.VISIBLE
-    }
-
-    // ---------- 界面切换 ----------
     private fun showLogin() {
         binding.loginPanel.visibility = View.VISIBLE
         binding.contentPanel.visibility = View.GONE
-        setLoading(false)
+        binding.progressBar.visibility = View.GONE
     }
 
     private fun showContent() {
         binding.loginPanel.visibility = View.GONE
         binding.contentPanel.visibility = View.VISIBLE
+        binding.accountText.text = "账号：${prefs.getString(KEY_USER, "") ?: ""}"
+        binding.errorText.visibility = View.GONE
     }
 
-    private fun setLoading(loading: Boolean) {
-        binding.progressBar.visibility = if (loading) View.VISIBLE else View.GONE
-        binding.loginButton.isEnabled = !loading
-        binding.refreshButton.isEnabled = !loading
+    private fun setBusy(value: Boolean) {
+        busy = value
+        binding.progressBar.visibility = if (value) View.VISIBLE else View.GONE
+        binding.loginButton.isEnabled = !value
+        binding.refreshButton.isEnabled = !value
+        binding.logoutButton.isEnabled = !value
+        binding.foldersButton.isEnabled = !value
+        binding.addItemButton.isEnabled = !value
+        binding.folderSpinner.isEnabled = !value
     }
 
-    private fun showError(msg: String?) {
-        if (msg.isNullOrEmpty()) {
-            binding.errorText.visibility = View.GONE
-        } else {
-            binding.errorText.visibility = View.VISIBLE
-            binding.errorText.text = msg
+    /**
+     * 在生命周期协程里执行一次网络任务（block 在主线程调度器上运行，
+     * 内部网络调用需自行 withContext(Dispatchers.IO)）。
+     */
+    private fun launchNetwork(onError: ((String) -> Unit)? = null, block: suspend () -> Unit) {
+        if (busy) return
+        setBusy(true)
+        binding.errorText.visibility = View.GONE
+        lifecycleScope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message ?: "操作失败"
+                if (onError != null) {
+                    onError(msg)
+                } else if (e is ApiException && e.code == 401) {
+                    onSessionExpired()
+                } else {
+                    showContentError(msg)
+                    toast(msg)
+                }
+            } finally {
+                setBusy(false)
+            }
         }
     }
 
-    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    private fun showLoginError(msg: String) {
+        binding.loginError.text = msg
+        binding.loginError.visibility = View.VISIBLE
+    }
+
+    private fun showContentError(msg: String) {
+        binding.errorText.text = msg
+        binding.errorText.visibility = View.VISIBLE
+    }
+
+    private fun toast(msg: String) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    // ---------- 读取 / 列表展示 ----------
+
+    private fun loadData() {
+        if (!hasValidToken()) {
+            onSessionExpired()
+            return
+        }
+        launchNetwork {
+            val url = currentUrl()
+            val token = currentToken()
+            val loaded = withContext(Dispatchers.IO) { ClipboardApi.loadAll(url, token) }
+            folders = loaded.toMutableList()
+            bindFolders(currentFolderName)
+            binding.errorText.visibility = View.GONE
+        }
+    }
+
+    /** 更新收藏夹下拉框，尽量保持选中 [preferred]（不存在则选第一个）。 */
+    private fun bindFolders(preferred: String?) {
+        val names = folders.map { it.name }
+        ignoreSpinnerEvents = true
+        folderAdapter.clear()
+        folderAdapter.addAll(folders.map { "${it.name}  (${it.items.size})" })
+        folderAdapter.notifyDataSetChanged()
+        val idx = if (preferred != null && preferred in names) names.indexOf(preferred) else 0
+        currentFolderName = names.getOrNull(idx)
+        if (idx >= 0) binding.folderSpinner.setSelection(idx)
+        ignoreSpinnerEvents = false
+        updateList()
+    }
+
+    private fun updateList() {
+        val folder = folders.firstOrNull { it.name == currentFolderName }
+        val query = binding.searchInput.text.toString().trim()
+        val allItems = folder?.items.orEmpty()
+        val visible = if (query.isEmpty()) {
+            allItems
+        } else {
+            allItems.filter {
+                it.text.contains(query, ignoreCase = true) ||
+                    it.description.contains(query, ignoreCase = true)
+            }
+        }
+        adapter.submit(visible.mapIndexed { index, item -> FavRow(index + 1, item) })
+
+        binding.statusText.text = when {
+            folder == null -> "还没有收藏夹"
+            query.isEmpty() -> "${folder.name} · 共 ${allItems.size} 条"
+            else -> "${folder.name} · 匹配 ${visible.size} / ${allItems.size} 条"
+        }
+        binding.emptyText.text = when {
+            folder == null -> "还没有收藏夹，点击「管理收藏夹」新建一个"
+            allItems.isEmpty() -> "这个收藏夹还是空的，点下方「新增条目」添加"
+            visible.isEmpty() -> "没有匹配「$query」的条目"
+            else -> ""
+        }
+        binding.emptyText.visibility = if (visible.isEmpty()) View.VISIBLE else View.GONE
+    }
+
+    // ---------- 条目操作 ----------
+
+    private fun showEditItemDialog(existing: FavItem?) {
+        val folderName = currentFolderName
+        if (folderName == null) {
+            toast("请先新建或选择一个收藏夹")
+            return
+        }
+        val view = layoutInflater.inflate(R.layout.dialog_edit_item, null)
+        val textInput = view.findViewById<EditText>(R.id.textInput)
+        val descInput = view.findViewById<EditText>(R.id.descInput)
+        textInput.setText(existing?.text ?: "")
+        descInput.setText(existing?.description ?: "")
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (existing == null) "新增条目 · $folderName" else "编辑条目")
+            .setView(view)
+            .setPositiveButton("保存", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val text = textInput.text.toString()
+                val desc = descInput.text.toString()
+                if (text.isBlank()) {
+                    textInput.error = "内容不能为空"
+                    return@setOnClickListener
+                }
+                if (busy) {
+                    toast("正在处理，请稍候")
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                if (existing == null) {
+                    doAddItem(folderName, text, desc)
+                } else {
+                    doEditItem(folderName, existing, text, desc)
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun showItemActions(item: FavItem) {
+        val folderName = currentFolderName ?: return
+        val options = arrayOf("编辑", "复制内容", "移动到其他收藏夹", "删除")
+        AlertDialog.Builder(this)
+            .setTitle(preview(item.text, 40))
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> showEditItemDialog(item)
+                    1 -> copyToClipboard(item.text)
+                    2 -> showMoveDialog(folderName, item)
+                    3 -> confirmDeleteItem(folderName, item)
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun copyToClipboard(text: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("收藏内容", text))
+        toast("已复制到剪贴板")
+    }
+
+    private fun confirmDeleteItem(folderName: String, item: FavItem) {
+        AlertDialog.Builder(this)
+            .setTitle("删除条目")
+            .setMessage(preview(item.text))
+            .setPositiveButton("删除") { _, _ -> doDeleteItem(folderName, item) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun doAddItem(folderName: String, text: String, desc: String) {
+        launchNetwork {
+            val url = currentUrl()
+            val token = currentToken()
+            withContext(Dispatchers.IO) {
+                val latest = ClipboardApi.loadAll(url, token)
+                val idx = latest.indexOfFirst { it.name == folderName }
+                if (idx < 0) throw ApiException("收藏夹「$folderName」已不存在，请刷新后重试")
+                val target = latest[idx]
+                val changed = latest.toMutableList()
+                changed[idx] = target.copy(items = target.items + FavItem(0, text, desc))
+                ClipboardApi.saveAll(url, token, changed)
+            }
+            folders = withContext(Dispatchers.IO) { ClipboardApi.loadAll(url, token) }.toMutableList()
+            bindFolders(folderName)
+            toast("已新增")
+        }
+    }
+
+    private fun doEditItem(folderName: String, existing: FavItem, text: String, desc: String) {
+        if (existing.id <= 0) {
+            toast("条目缺少 id，请刷新后重试")
+            return
+        }
+        launchNetwork {
+            val url = currentUrl()
+            val token = currentToken()
+            withContext(Dispatchers.IO) {
+                val latest = ClipboardApi.loadAll(url, token)
+                var found = false
+                val changed = latest.map { folder ->
+                    if (folder.name != folderName) {
+                        folder
+                    } else {
+                        folder.copy(
+                            items = folder.items.map { item ->
+                                if (item.id == existing.id) {
+                                    found = true
+                                    item.copy(text = text, description = desc)
+                                } else {
+                                    item
+                                }
+                            }
+                        )
+                    }
+                }
+                if (!found) throw ApiException("条目已被其他设备修改或删除，请刷新后重试")
+                ClipboardApi.saveAll(url, token, changed)
+            }
+            folders = withContext(Dispatchers.IO) { ClipboardApi.loadAll(url, token) }.toMutableList()
+            bindFolders(folderName)
+            toast("已保存")
+        }
+    }
+
+    private fun doDeleteItem(folderName: String, item: FavItem) {
+        if (item.id <= 0) {
+            toast("条目缺少 id，请刷新后重试")
+            return
+        }
+        launchNetwork {
+            val url = currentUrl()
+            val token = currentToken()
+            withContext(Dispatchers.IO) { ClipboardApi.deleteItem(url, token, item.id) }
+            folders = withContext(Dispatchers.IO) { ClipboardApi.loadAll(url, token) }.toMutableList()
+            bindFolders(folderName)
+            toast("已删除")
+        }
+    }
+
+    private fun showMoveDialog(folderName: String, item: FavItem) {
+        val targets = folders.map { it.name }.filter { it != folderName }
+        if (targets.isEmpty()) {
+            toast("没有其他收藏夹可移动")
+            return
+        }
+        val names = targets.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("移动到…")
+            .setItems(names) { _, which -> doMoveItem(folderName, names[which], item) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun doMoveItem(fromFolder: String, toFolder: String, item: FavItem) {
+        if (item.id <= 0) {
+            toast("条目缺少 id，请刷新后重试")
+            return
+        }
+        launchNetwork {
+            val url = currentUrl()
+            val token = currentToken()
+            withContext(Dispatchers.IO) {
+                val latest = ClipboardApi.loadAll(url, token)
+                val from = latest.firstOrNull { it.name == fromFolder }
+                    ?: throw ApiException("原收藏夹已不存在，请刷新后重试")
+                if (latest.none { it.name == toFolder }) {
+                    throw ApiException("目标收藏夹已不存在，请刷新后重试")
+                }
+                val moved = from.items.firstOrNull { it.id == item.id }
+                    ?: throw ApiException("条目已被其他设备修改或删除，请刷新后重试")
+                val changed = latest.map { folder ->
+                    when (folder.name) {
+                        fromFolder -> folder.copy(items = folder.items.filter { it.id != moved.id })
+                        toFolder -> folder.copy(
+                            items = folder.items + FavItem(0, moved.text, moved.description)
+                        )
+                        else -> folder
+                    }
+                }
+                ClipboardApi.saveAll(url, token, changed)
+            }
+            folders = withContext(Dispatchers.IO) { ClipboardApi.loadAll(url, token) }.toMutableList()
+            bindFolders(fromFolder)
+            toast("已移动到「$toFolder」")
+        }
+    }
+
+    // ---------- 收藏夹操作 ----------
+
+    private fun showFolderMenu() {
+        val current = folders.firstOrNull { it.name == currentFolderName }
+        val options = arrayOf("新建收藏夹", "重命名当前收藏夹", "删除当前收藏夹")
+        AlertDialog.Builder(this)
+            .setTitle("管理收藏夹")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> showFolderNameDialog(null)
+                    1 -> if (current == null) toast("请先选择收藏夹") else showFolderNameDialog(current.name)
+                    2 -> if (current == null) toast("请先选择收藏夹") else confirmDeleteFolder(current.name, current.items.size)
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showFolderNameDialog(oldName: String?) {
+        val view = layoutInflater.inflate(R.layout.dialog_folder_name, null)
+        val input = view.findViewById<EditText>(R.id.folderNameInput)
+        if (oldName != null) {
+            input.setText(oldName)
+            input.setSelection(oldName.length)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (oldName == null) "新建收藏夹" else "重命名收藏夹")
+            .setView(view)
+            .setPositiveButton("确定", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val name = input.text.toString().trim()
+                if (name.isEmpty()) {
+                    input.error = "名称不能为空"
+                    return@setOnClickListener
+                }
+                if (busy) {
+                    toast("正在处理，请稍候")
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                if (oldName == null) doCreateFolder(name) else doRenameFolder(oldName, name)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun doCreateFolder(name: String) {
+        launchNetwork {
+            val url = currentUrl()
+            val token = currentToken()
+            withContext(Dispatchers.IO) {
+                val latest = ClipboardApi.loadAll(url, token)
+                if (latest.any { it.name == name }) {
+                    throw ApiException("收藏夹「$name」已存在")
+                }
+                ClipboardApi.saveAll(url, token, latest + Folder(name, emptyList()))
+            }
+            folders = withContext(Dispatchers.IO) { ClipboardApi.loadAll(url, token) }.toMutableList()
+            bindFolders(name)
+            toast("已创建收藏夹「$name」")
+        }
+    }
+
+    private fun doRenameFolder(oldName: String, newName: String) {
+        if (oldName == newName) return
+        launchNetwork {
+            val url = currentUrl()
+            val token = currentToken()
+            withContext(Dispatchers.IO) {
+                val latest = ClipboardApi.loadAll(url, token)
+                if (latest.none { it.name == oldName }) {
+                    throw ApiException("收藏夹已不存在，请刷新后重试")
+                }
+                if (latest.any { it.name == newName }) {
+                    throw ApiException("收藏夹「$newName」已存在")
+                }
+                val changed = latest.map { if (it.name == oldName) it.copy(name = newName) else it }
+                ClipboardApi.saveAll(url, token, changed)
+            }
+            folders = withContext(Dispatchers.IO) { ClipboardApi.loadAll(url, token) }.toMutableList()
+            bindFolders(newName)
+            toast("已重命名")
+        }
+    }
+
+    private fun confirmDeleteFolder(name: String, count: Int) {
+        AlertDialog.Builder(this)
+            .setTitle("删除收藏夹")
+            .setMessage("确定删除收藏夹「$name」及其中的 $count 条内容吗？此操作不可撤销。")
+            .setPositiveButton("删除") { _, _ -> doDeleteFolder(name) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun doDeleteFolder(name: String) {
+        launchNetwork {
+            val url = currentUrl()
+            val token = currentToken()
+            withContext(Dispatchers.IO) {
+                val latest = ClipboardApi.loadAll(url, token)
+                if (latest.none { it.name == name }) {
+                    throw ApiException("收藏夹已不存在，请刷新后重试")
+                }
+                ClipboardApi.saveAll(url, token, latest.filter { it.name != name })
+            }
+            folders = withContext(Dispatchers.IO) { ClipboardApi.loadAll(url, token) }.toMutableList()
+            bindFolders(null)
+            toast("已删除收藏夹")
+        }
+    }
+
+    // ---------- 辅助 ----------
+
+    private fun preview(text: String, max: Int = 80): String {
+        val oneLine = text.replace('\n', ' ').replace('\r', ' ').trim()
+        if (oneLine.isEmpty()) return "(空内容)"
+        return if (oneLine.length <= max) oneLine else oneLine.substring(0, max) + "…"
+    }
 
     companion object {
-        private const val PREFS = "clipboard_viewer"
+        private const val PREFS = "clipboard_favorites"
         private const val KEY_URL = "worker_url"
         private const val KEY_USER = "username"
         private const val KEY_TOKEN = "token"

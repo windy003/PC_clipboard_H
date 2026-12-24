@@ -11,7 +11,6 @@ import keyboard
 import time
 import re
 import traceback
-from html import escape
 import ctypes
 from ctypes import wintypes
 
@@ -20,64 +19,6 @@ from d1_storage import D1Storage, load_env_file
 import keyboard
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication
-
-
-def _short_preview(text, limit=10):
-    """取文本前 limit 个字符用于提示，超出部分用 ... 代替。
-
-    换行/连续空白先压成单个空格，避免提示框被撑成多行。
-    """
-    one_line = " ".join(str(text).split())
-    if len(one_line) <= limit:
-        return one_line
-    return one_line[:limit] + "..."
-
-
-def _win_clipboard_text():
-    """用 Windows API 直接读取剪贴板里的 Unicode 文本（Qt 偶尔读不到时兜底）。
-
-    关键点：GetClipboardData 返回的是句柄，在 64 位下必须显式声明 restype，
-    否则会被截断成 32 位；读取长度也要用 GlobalSize 限定，避免读越界
-    （越界读会直接让进程崩溃）。
-    """
-    CF_UNICODETEXT = 13
-    user32 = ctypes.WinDLL('user32', use_last_error=True)
-    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-
-    user32.OpenClipboard.argtypes = [wintypes.HWND]
-    user32.OpenClipboard.restype = wintypes.BOOL
-    user32.GetClipboardData.argtypes = [wintypes.UINT]
-    user32.GetClipboardData.restype = wintypes.HANDLE
-    user32.CloseClipboard.argtypes = []
-    user32.CloseClipboard.restype = wintypes.BOOL
-
-    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
-    kernel32.GlobalLock.restype = ctypes.c_void_p
-    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
-    kernel32.GlobalUnlock.restype = wintypes.BOOL
-    kernel32.GlobalSize.argtypes = [wintypes.HGLOBAL]
-    kernel32.GlobalSize.restype = ctypes.c_size_t
-
-    if not user32.OpenClipboard(None):
-        return None
-    try:
-        h = user32.GetClipboardData(CF_UNICODETEXT)
-        if not h:
-            return ''
-        ptr = kernel32.GlobalLock(h)
-        if not ptr:
-            return ''
-        try:
-            size = kernel32.GlobalSize(h)
-            if size < 2:
-                return ''
-            raw = ctypes.string_at(ptr, size)
-            # UTF-16LE，截到第一个 NUL 结束符为止
-            return raw.decode('utf-16-le', errors='ignore').split('\x00', 1)[0]
-        finally:
-            kernel32.GlobalUnlock(h)
-    finally:
-        user32.CloseClipboard()
 
 
 # ===== 全局热键：使用 Windows 原生 RegisterHotKey =====
@@ -598,80 +539,6 @@ class PreviewWindow(QWidget):
             super().keyPressEvent(event)
     
     
-
-class ToastNotification(QWidget):
-    """短暂提示窗口：显示一段文字后，在指定毫秒数后自动消失。
-
-    用于「移动到记忆夹成功」这类轻量反馈，不抢占焦点、置顶显示。
-    """
-    def __init__(self, parent=None):
-        super().__init__(parent, Qt.WindowType.Tool |
-                         Qt.WindowType.FramelessWindowHint |
-                         Qt.WindowType.WindowStaysOnTopHint)
-        # 背景透明以呈现圆角；显示时不激活窗口，避免抢走当前焦点
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-
-        # 用内部 QFrame 承载背景样式（顶层窗口透明时背景样式不直接生效）
-        self.frame = QFrame()
-        self.frame.setObjectName("toast_frame")
-        self.frame.setStyleSheet("""
-            QFrame#toast_frame {
-                background-color: rgba(50, 50, 50, 235);
-                border-radius: 10px;
-            }
-            QLabel {
-                color: white;
-                font-size: 15px;
-                font-weight: bold;
-            }
-        """)
-        inner = QVBoxLayout(self.frame)
-        inner.setContentsMargins(28, 16, 28, 16)
-        self.label = QLabel("")
-        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        # 允许消息里用 <span style="color:..."> 给部分文字单独着色
-        self.label.setTextFormat(Qt.TextFormat.RichText)
-        inner.addWidget(self.label)
-        outer.addWidget(self.frame)
-
-        # 单次定时器，到点自动隐藏
-        self._timer = QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.timeout.connect(self.hide)
-
-    def show_message(self, text, duration=2000, anchor=None):
-        """显示提示文字，duration 毫秒后自动消失。
-
-        anchor 为定位参照窗口（居中其上）；若 anchor 为 None 或不可见，则居中到
-        鼠标当前所在的屏幕——这样在主窗口隐藏（全局热键触发）时也能正常显示。
-        """
-        self.label.setText(text)
-        self.adjustSize()
-
-        if anchor is not None and anchor.isVisible():
-            geo = anchor.geometry()
-            x = geo.center().x() - self.width() // 2
-            y = geo.center().y() - self.height() // 2
-            self.move(x, y)
-        else:
-            # 居中到鼠标所在屏幕（多屏时定位更准确）
-            from PyQt6.QtGui import QCursor
-            screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
-            if screen is None:
-                screen = QApplication.screens()[0] if QApplication.screens() else None
-            geo = screen.geometry() if screen is not None else self.geometry()
-            x = geo.center().x() - self.width() // 2
-            y = geo.center().y() - self.height() // 2
-            self.move(x, y)
-
-        self.show()
-        self.raise_()
-        self._timer.start(duration)
-
 
 class EditItemDialog(QDialog):
     """编辑条目对话框"""
@@ -1477,29 +1344,6 @@ class LoginDialog(QDialog):
             QMessageBox.critical(self, "登录失败", str(e))
 
 
-class CloudAppendWorker(QThread):
-    """后台线程：把一条记忆「只追加」到云端（不影响其它收藏夹），完成后用信号回传。
-
-    出箱模式专用：成功后主线程会把这条标记为 synced（之后不再上传），
-    失败则保留为待发状态以便下次重试。放后台是为了不阻塞 UI。
-    """
-    finished_append = pyqtSignal(str, bool, str)  # (text, 是否成功, 错误信息)
-
-    def __init__(self, d1, folder, text, parent=None):
-        super().__init__(parent)
-        self.d1 = d1
-        self.folder = folder
-        self.text = text
-
-    def run(self):
-        try:
-            self.d1.append(self.folder, [{"text": self.text, "description": ""}])
-            self.finished_append.emit(self.text, True, "")
-        except Exception as e:
-            print(f"追加记忆到云端失败: {e}")
-            self.finished_append.emit(self.text, False, str(e))
-
-
 class ClipboardHistoryApp(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1723,14 +1567,8 @@ class ClipboardHistoryApp(QMainWindow):
         """注册/重新注册所有全局热键"""
         main_hotkey = self.config.get('hotkey', 'ctrl+windows+a')
         search_hotkey = self.config.get('search_hotkey', 'ctrl+alt+a')
-        memory_hotkey = self.config.get('memory_hotkey', 'alt+y')
-        terminal_memory_hotkey = self.config.get('terminal_memory_hotkey', 'alt+d')
         ok_main = self.hotkey_manager.register('main', main_hotkey, self.toggle_window)
         ok_search = self.hotkey_manager.register('search', search_hotkey, self.show_search_dialog)
-        # 同步剪贴板到「记忆」：先自己 Ctrl+C 复制，再按热键
-        self.hotkey_manager.register('memory', memory_hotkey, self.sync_clipboard_to_memory)
-        # 第二个同步热键（终端/普通窗口通用，行为与上面一致）
-        self.hotkey_manager.register('terminal_memory', terminal_memory_hotkey, self.sync_clipboard_to_memory)
         if (not ok_main or not ok_search) and hasattr(self, 'tray_icon'):
             self.tray_icon.showMessage(
                 "热键注册失败",
@@ -1975,14 +1813,6 @@ class ClipboardHistoryApp(QMainWindow):
         search_hotkey_action = tray_menu.addAction("重新设置搜索快捷键")
         search_hotkey_action.triggered.connect(self.show_search_hotkey_settings)
 
-        # 设置「复制后同步剪贴板到记忆」快捷键
-        memory_hotkey_action = tray_menu.addAction("设置同步剪贴板到记忆快捷键")
-        memory_hotkey_action.triggered.connect(self.show_memory_hotkey_settings)
-
-        # 设置第二个同步快捷键（终端/普通窗口通用）
-        terminal_memory_hotkey_action = tray_menu.addAction("设置终端同步剪贴板到记忆快捷键")
-        terminal_memory_hotkey_action.triggered.connect(self.show_terminal_memory_hotkey_settings)
-
         self.delete_history = []
 
         # 添加分隔线
@@ -2099,16 +1929,6 @@ class ClipboardHistoryApp(QMainWindow):
               self.stacked_widget.currentIndex() == 1):
             # 打开收藏夹下拉菜单
             self.folder_combo.showPopup()
-        # Alt+J：在历史记录面板，将高亮选中的条目移动到「记忆」收藏夹
-        elif (event.modifiers() == Qt.KeyboardModifier.AltModifier and
-              event.key() == Qt.Key.Key_J and
-              self.stacked_widget.currentIndex() == 0):
-            self.move_history_to_memory()
-        # Alt+J：在「记忆」收藏夹面板，将高亮选中的条目上传到云端
-        elif (event.modifiers() == Qt.KeyboardModifier.AltModifier and
-              event.key() == Qt.Key.Key_J and
-              self.stacked_widget.currentIndex() == 1):
-            self.upload_selected_memory_to_cloud()
         elif (event.modifiers() == Qt.KeyboardModifier.AltModifier and
               self.stacked_widget.currentIndex() == 1):
             if event.key() == Qt.Key.Key_Up:
@@ -2161,12 +1981,6 @@ class ClipboardHistoryApp(QMainWindow):
         current_row = self.favorites_list.currentRow()
         if current_row >= 0:  # 确保有选中的项目
             current_item = self.favorites[self.current_folder][current_row]
-            # 「记忆」夹里已同步的条目只在云端保管，本机删除不会影响云端
-            removing_synced_memory = (
-                self.current_folder == "记忆"
-                and isinstance(current_item, dict)
-                and current_item.get("synced")
-            )
 
             # 保存删除信息用于撤销
             deleted_item = {
@@ -2185,9 +1999,6 @@ class ClipboardHistoryApp(QMainWindow):
             # 保存更改
             self.save_favorites()
 
-            if removing_synced_memory:
-                self.show_toast("已从本机移除,云端仍保留", 1500)
-            
             # 如果当前收藏夹为空且不是默认收藏夹，询问是否删除该收藏夹
             if not self.favorites[self.current_folder] and self.current_folder != "默认收藏夹":
                 reply = QMessageBox.question(
@@ -2429,17 +2240,6 @@ class ClipboardHistoryApp(QMainWindow):
         """把加载到的收藏夹数据应用到界面。"""
         favorites = favorites or {}
 
-        # 「记忆」夹走出箱模式：云端只追加、不删除。这里把云端已累积的记忆加载到本机
-        # 仅用于查看，统一打上 synced 标记——它们是「已同步」的，_flush_pending_memory
-        # 会跳过，绝不会被当成本地待发项重复上传。
-        cloud_memory = favorites.get("记忆") or []
-        memory_items = []
-        for entry in cloud_memory:
-            text = entry.get("text") if isinstance(entry, dict) else str(entry)
-            if text:
-                memory_items.append({"text": text, "description": "", "synced": True})
-        favorites["记忆"] = memory_items
-
         self.favorites = favorites
 
         # 确保至少有默认收藏夹
@@ -2500,11 +2300,7 @@ class ClipboardHistoryApp(QMainWindow):
             print("未登录，收藏夹将无法读取/保存（本应用仅使用云端数据）")
 
     def save_favorites(self):
-        """把收藏记录（不含「记忆」夹）异步整包保存到云端 Worker（不写本地文件）。
-
-        「记忆」夹走出箱模式：经 /append 只追加、云端只增不减，故不能参与这里的
-        整包覆盖——否则会把云端已累积的记忆一并删掉。详见 _send_to_memory。
-        """
+        """把收藏记录异步整包保存到云端 Worker（不写本地文件）。"""
         try:
             if not (self.d1.enabled and self.d1.has_valid_token()):
                 print("未登录云端，无法保存收藏夹")
@@ -2513,9 +2309,7 @@ class ClipboardHistoryApp(QMainWindow):
             if not getattr(self, '_cloud_ready', False):
                 print("云端数据未就绪，跳过保存以保护云端数据")
                 return
-            # 排除「记忆」夹后再整包保存
-            snapshot = {k: v for k, v in self.favorites.items() if k != "记忆"}
-            self.d1.save_async(snapshot)
+            self.d1.save_async(self.favorites)
         except Exception as e:
             print(f"保存收藏记录时出错: {e}")
             traceback.print_exc()
@@ -2576,34 +2370,6 @@ class ClipboardHistoryApp(QMainWindow):
                 # 重新注册搜索热键
                 if self.hotkey_manager.register('search', new_hotkey, self.show_search_dialog):
                     QMessageBox.information(self, "设置成功", f"搜索快捷键已更改为: {new_hotkey}")
-                else:
-                    QMessageBox.warning(self, "设置失败", f"快捷键 {new_hotkey} 注册失败，可能被其它程序占用，请更换组合。")
-
-    def show_memory_hotkey_settings(self):
-        """设置「同步剪贴板到记忆」的快捷键"""
-        dialog = HotkeySettingDialog(self, self.config.get('memory_hotkey', 'alt+y'))
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            new_hotkey = dialog.new_hotkey
-            if new_hotkey != self.config.get('memory_hotkey', 'alt+y'):
-                self.config['memory_hotkey'] = new_hotkey
-                self.save_config()
-                # 重新注册记忆热键
-                if self.hotkey_manager.register('memory', new_hotkey, self.sync_clipboard_to_memory):
-                    QMessageBox.information(self, "设置成功", f"同步剪贴板到记忆快捷键已更改为: {new_hotkey}")
-                else:
-                    QMessageBox.warning(self, "设置失败", f"快捷键 {new_hotkey} 注册失败，可能被其它程序占用，请更换组合。")
-
-    def show_terminal_memory_hotkey_settings(self):
-        """设置第二个「同步剪贴板到记忆」快捷键（终端/普通窗口通用）"""
-        dialog = HotkeySettingDialog(self, self.config.get('terminal_memory_hotkey', 'alt+d'))
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            new_hotkey = dialog.new_hotkey
-            if new_hotkey != self.config.get('terminal_memory_hotkey', 'alt+d'):
-                self.config['terminal_memory_hotkey'] = new_hotkey
-                self.save_config()
-                # 重新注册终端记忆热键
-                if self.hotkey_manager.register('terminal_memory', new_hotkey, self.sync_clipboard_to_memory):
-                    QMessageBox.information(self, "设置成功", f"终端同步剪贴板到记忆快捷键已更改为: {new_hotkey}")
                 else:
                     QMessageBox.warning(self, "设置失败", f"快捷键 {new_hotkey} 注册失败，可能被其它程序占用，请更换组合。")
 
@@ -2745,181 +2511,6 @@ class ClipboardHistoryApp(QMainWindow):
                 
                 # 保存更改
                 self.save_favorites()
-
-    def show_toast(self, message, duration=2000):
-        """弹出一个短暂提示窗口，duration 毫秒后自动消失（居中于主窗口）。
-
-        提示窗口只是反馈，任何异常都不应影响主流程（PyQt6 中槽内未捕获异常
-        会直接终止进程）。
-        """
-        try:
-            if not hasattr(self, '_toast') or self._toast is None:
-                self._toast = ToastNotification(self)
-            self._toast.show_message(message, duration, anchor=self)
-        except Exception as e:
-            print(f"显示提示失败: {e}")
-
-    def _send_to_memory(self, text):
-        """把一条文本送入「记忆」出箱：先入本地待发队列，再后台「只追加」到云端。
-
-        同步成功后这条标记为 synced（继续在本机展示，但之后绝不会再被上传），
-        失败则留在本地待发队列、下次重试。
-        云端只增不减，交给安卓 app 独立处理。返回 True 表示已受理（开始同步）。
-        """
-        MEMORY_FOLDER = "记忆"
-        if not text:
-            return False
-
-        # 出箱依赖云端：未登录则无法同步，直接告知用户
-        if not (self.d1.enabled and self.d1.has_valid_token()):
-            self.show_toast("失败,未登录云端,无法同步记忆", 1500)
-            return False
-
-        # 确保「记忆」收藏夹存在于下拉菜单
-        self.favorites.setdefault(MEMORY_FOLDER, [])
-        if self.folder_combo.findText(MEMORY_FOLDER) == -1:
-            self.folder_combo.addItem(MEMORY_FOLDER)
-
-        # 待发队列里已有相同文本（含正在发送中的）则不重复加入
-        pending_texts = {(it["text"] if isinstance(it, dict) else str(it))
-                         for it in self.favorites[MEMORY_FOLDER]}
-        if text in pending_texts:
-            self.show_toast("失败,记忆文件夹中已存在相同条目", 1500)
-            return False
-
-        # 先放入本地待发队列（同步成功前不丢）
-        self.favorites[MEMORY_FOLDER].append({"text": text, "description": ""})
-        if self.current_folder == MEMORY_FOLDER:
-            self.favorites_list.addItem(self.truncate_text(text))
-            self.update_list_numbers(self.favorites_list)
-
-        self.show_toast("正在同步记忆到云端…", 1000)
-        self._flush_pending_memory()
-        return True
-
-    def _flush_pending_memory(self, only_text=None):
-        """把本地「记忆」待发队列里尚未在途的条目逐条「只追加」到云端。
-
-        传入 only_text 时只上传该条（用于在「记忆」收藏夹里手动上传高亮选中项）。
-        """
-        MEMORY_FOLDER = "记忆"
-        if not (self.d1.enabled and self.d1.has_valid_token()):
-            return
-        if not hasattr(self, "_memory_inflight"):
-            self._memory_inflight = set()      # 正在发送中的文本，避免重复发送
-        if not hasattr(self, "_append_workers"):
-            self._append_workers = []          # 持有运行中的线程，防止被回收
-
-        for item in list(self.favorites.get(MEMORY_FOLDER, [])):
-            # 云端已同步、仅用于本机展示的条目不再上传
-            if isinstance(item, dict) and item.get("synced"):
-                continue
-            text = item["text"] if isinstance(item, dict) else str(item)
-            if not text or text in self._memory_inflight:
-                continue
-            if only_text is not None and text != only_text:
-                continue
-            self._memory_inflight.add(text)
-            worker = CloudAppendWorker(self.d1, MEMORY_FOLDER, text, self)
-            worker.finished_append.connect(self._on_memory_appended)
-            self._append_workers.append(worker)
-            worker.start()
-
-    def _on_memory_appended(self, text, ok, err):
-        """CloudAppendWorker 的回调（主线程）：成功则标记该条为已同步，失败则保留待发。"""
-        # PyQt6 中槽函数抛出的异常会直接终止整个进程（pythonw 下无任何提示），
-        # 所以这里必须兜住所有异常。
-        try:
-            self._handle_memory_appended(text, ok)
-        except Exception as e:
-            print(f"处理记忆同步结果出错: {e}")
-
-    def _handle_memory_appended(self, text, ok):
-        MEMORY_FOLDER = "记忆"
-        if hasattr(self, "_memory_inflight"):
-            self._memory_inflight.discard(text)
-        if hasattr(self, "_append_workers"):
-            self._append_workers = [w for w in self._append_workers if w.isRunning()]
-
-        if ok:
-            # 同步成功：标记为已同步（继续在本机展示，但不会再被上传）
-            lst = self.favorites.get(MEMORY_FOLDER, [])
-            for i, item in enumerate(lst):
-                existing = item["text"] if isinstance(item, dict) else str(item)
-                if existing == text:
-                    lst[i] = {"text": text, "description": "", "synced": True}
-                    break
-            if self.current_folder == MEMORY_FOLDER:
-                self.change_folder(MEMORY_FOLDER)  # 刷新列表显示
-            # 同步成功的文字用红色突出，其余提示文字保持白色
-            preview = escape(_short_preview(text))
-            self.show_toast(
-                f'同步 <span style="color:#ff5555;">{preview}</span> 到记忆文件夹成功', 2000)
-        else:
-            # 失败：仍留在本地待发队列，下次添加新记忆或手动上传时会重试
-            self.show_toast("失败,未能同步到云端,已留在本地待重试", 2000)
-
-    def move_history_to_memory(self):
-        """将历史记录中高亮选中的条目送入「记忆」出箱（同步到云端后标记为已同步）。"""
-        current_row = self.history_list.currentRow()
-        if current_row < 0 or current_row >= len(self.clipboard_history):
-            return
-
-        text = self._item_to_text(self.clipboard_history[current_row])
-        self._send_to_memory(text)
-
-    def upload_selected_memory_to_cloud(self):
-        """在「记忆」收藏夹面板：将高亮选中的待发条目上传到云端（成功后标记为已同步）。
-
-        与历史面板的 Alt+J 一致，只是这里条目本就在「记忆」待发队列中，直接复用
-        _flush_pending_memory 把选中的这一条「只追加」到云端。
-        """
-        MEMORY_FOLDER = "记忆"
-        if self.current_folder != MEMORY_FOLDER:
-            return
-        current_row = self.favorites_list.currentRow()
-        items = self.favorites.get(MEMORY_FOLDER, [])
-        if current_row < 0 or current_row >= len(items):
-            return
-
-        # 出箱依赖云端：未登录则无法同步，直接告知用户
-        if not (self.d1.enabled and self.d1.has_valid_token()):
-            self.show_toast("失败,未登录云端,无法同步记忆", 1500)
-            return
-
-        item = items[current_row]
-        if isinstance(item, dict) and item.get("synced"):
-            self.show_toast("该条已在云端,无需重复上传", 1500)
-            return
-        text = item["text"] if isinstance(item, dict) else str(item)
-        if not text:
-            return
-
-        self.show_toast("正在同步记忆到云端…", 1000)
-        self._flush_pending_memory(only_text=text)
-
-    def sync_clipboard_to_memory(self):
-        """全局热键回调：把剪贴板里最新的一条内容同步到「记忆」收藏夹。
-
-        使用方式：先自己 Ctrl+C 复制文本，再按本快捷键。热键本身只读取剪贴板，
-        不再模拟 Ctrl+C / 鼠标右键，也不清空剪贴板——这样不会和当前程序抢剪贴板，
-        也不会因模拟输入而崩溃。
-        """
-        try:
-            text = self.clipboard.text()
-
-            # Qt 偶尔读不到其它进程写入的内容，用 Windows API 兜底
-            if not text:
-                text = _win_clipboard_text() or ""
-
-            if not text or not text.strip():
-                self.show_toast("剪贴板为空,请先复制文本", 1500)
-                return
-
-            # 送入「记忆」出箱：同步完成后标记为已同步，提示由 _send_to_memory 处理
-            self._send_to_memory(text)
-        except Exception as e:
-            self.show_toast(f"失败,{e}", 1500)
 
     def change_folder(self, folder_name):
         """切换当前收藏夹"""
