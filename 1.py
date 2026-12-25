@@ -662,12 +662,16 @@ class SearchDialog(QDialog):
         # 设置右键菜单
         self.results_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.results_list.customContextMenuRequested.connect(self.show_results_context_menu)
+        # 为结果列表添加按键事件过滤器，处理 Delete / Ctrl+Z
+        self.results_list.installEventFilter(self)
         split_layout.addWidget(self.results_list)
-        
+
         layout.addLayout(split_layout)
-        
+
         # 存储搜索结果
         self.results = []  # 确保初始化 results 列表
+        # 删除撤销栈：记录从搜索结果中删除的条目及其原始位置
+        self.undo_stack = []
         
         # 创建预览窗口但不显示
         self.preview_window = PreviewWindow()
@@ -682,7 +686,7 @@ class SearchDialog(QDialog):
         # )
         
         # 添加提示标签
-        hint_label = QLabel("提示: 选中条目后按E键或右键可编辑内容和描述")
+        hint_label = QLabel("提示: 选中条目后按E键或右键可编辑内容和描述；按 Delete 删除，Ctrl+Z 撤销")
         hint_label.setStyleSheet("color: gray; font-style: italic;")
         layout.addWidget(hint_label)
         
@@ -803,60 +807,103 @@ class SearchDialog(QDialog):
             QMessageBox.information(self, "移动成功", f"已移动到收藏夹: {target_folder}")
     
 
+    def _refresh_history_list(self):
+        """重建主窗口的历史记录列表显示"""
+        parent = self.parent_app
+        parent.history_list.clear()
+        for item in parent.clipboard_history:
+            parent.history_list.addItem(parent.truncate_text(parent._item_display_text(item)))
+        parent.update_list_numbers(parent.history_list)
+
     def delete_selected_item(self):
-        """删除选中的搜索结果项，并从原始数据源中删除"""
+        """删除选中的搜索结果项，并从原始数据源中删除（可直接撤销）"""
         index = self.results_list.currentRow()
-        if 0 <= index < len(self.results):
-            source, text, description = self.results[index]
-            
-            # 截断显示的文本
-            truncated_text = text[:50] + ('...' if len(text) > 50 else '')
-            
-            # 确认删除 - 使用正确的按钮类型
-            reply = QMessageBox.question(
-                self, "确认删除", 
-                f"确定要从{source}中删除此项？\n{truncated_text}",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, 
-                QMessageBox.StandardButton.No
-            )
-            
-            if reply == QMessageBox.StandardButton.Yes:
-                # 从搜索结果中删除
-                self.results.pop(index)
-                self.fill_results()
-                
-                # 从数据源中删除
-                parent = self.parent()
-                if source.startswith("收藏夹-"):
-                    # 提取收藏夹名称
-                    folder_name = source[4:]  # 去掉"收藏夹-"前缀
-                    
-                    # 检查收藏夹是否存在
-                    if folder_name in parent.favorites:
-                        # 遍历收藏夹中的项目
-                        for i, item in enumerate(parent.favorites[folder_name]):
-                            if isinstance(item, dict) and item["text"] == text:
-                                # 从收藏夹数据中删除
-                                parent.favorites[folder_name].pop(i)
-                                parent.save_favorites()
-                                
-                                # 如果当前显示的是该收藏夹，更新 UI
-                                if parent.current_folder == folder_name:
-                                    parent.favorites_list.takeItem(i)
-                                    parent.update_list_numbers(parent.favorites_list)
-                                break
-                elif source == "历史记录":
-                    # 在历史记录中查找并删除
-                    for i, history_text in enumerate(parent.clipboard_history):
-                        if parent._item_to_text(history_text) == text:
-                            # 从历史记录中删除
-                            deleted_item = parent.clipboard_history.pop(i)
-                            parent.delete_history.append(deleted_item)
-                            parent.update_history_list()
-                            parent.save_history()
-                            break
-                
-                print(f"已从{source}中删除项目")
+        if not (0 <= index < len(self.results)):
+            return
+        source, text, description = self.results[index]
+        parent = self.parent_app
+        record = None
+
+        if source.startswith("收藏夹-"):
+            # 提取收藏夹名称
+            folder_name = source[4:]  # 去掉"收藏夹-"前缀
+            if folder_name in parent.favorites:
+                items = parent.favorites[folder_name]
+                for i, item in enumerate(items):
+                    item_text = item.get("text", "") if isinstance(item, dict) else str(item)
+                    if item_text == text:
+                        deleted_item = items.pop(i)
+                        record = {
+                            'source': source,
+                            'folder': folder_name,
+                            'item': deleted_item,
+                            'position': i,
+                        }
+                        parent.save_favorites()
+                        # 如果当前显示的是该收藏夹，更新 UI
+                        if parent.current_folder == folder_name:
+                            parent.change_folder(folder_name)
+                        break
+        elif source == "历史记录":
+            # 在历史记录中查找并删除
+            for i, history_item in enumerate(parent.clipboard_history):
+                if parent._item_to_text(history_item) == text:
+                    deleted_item = parent.clipboard_history.pop(i)
+                    record = {
+                        'source': source,
+                        'item': deleted_item,
+                        'position': i,
+                    }
+                    parent.save_history()
+                    self._refresh_history_list()
+                    break
+
+        if record is None:
+            return
+
+        self.undo_stack.append(record)
+
+        # 从搜索结果中删除
+        self.results.pop(index)
+        self.fill_results()
+        if self.results_list.count() > 0:
+            self.results_list.setCurrentRow(min(index, self.results_list.count() - 1))
+        print(f"已从{source}中删除项目")
+
+    def undo_delete_from_results(self):
+        """撤销上一次在搜索结果中执行的删除操作"""
+        if not self.undo_stack:
+            return
+        record = self.undo_stack.pop()
+        parent = self.parent_app
+        source = record['source']
+        position = record['position']
+        item = record['item']
+
+        if source == "历史记录":
+            position = min(position, len(parent.clipboard_history))
+            parent.clipboard_history.insert(position, item)
+            parent.save_history()
+            self._refresh_history_list()
+        elif source.startswith("收藏夹-"):
+            folder = record['folder']
+            if folder not in parent.favorites:
+                parent.favorites[folder] = []
+                parent.folder_combo.addItem(folder)
+            favorites_items = parent.favorites[folder]
+            position = min(position, len(favorites_items))
+            favorites_items.insert(position, item)
+            parent.save_favorites()
+            if parent.current_folder == folder:
+                parent.change_folder(folder)
+
+        # 重新执行当前搜索，让恢复的条目回到结果列表中
+        self.perform_search()
+        for i, (res_source, res_text, _) in enumerate(self.results):
+            if res_source == source and res_text == parent._item_to_text(item):
+                self.results_list.setCurrentRow(i)
+                break
+        print(f"已撤销删除，恢复到{source}")
 
     def edit_selected_item(self):
         """编辑选中的搜索结果项"""
@@ -963,6 +1010,13 @@ class SearchDialog(QDialog):
             # 如果按下 Alt+D，聚焦到搜索框
             self.search_input.setFocus()
             self.search_input.selectAll()  # 选中所有文本以便直接输入
+        elif event.key() == Qt.Key.Key_Delete:
+            # 按下 Delete 直接删除选中的搜索结果
+            self.delete_selected_item()
+        elif (event.key() == Qt.Key.Key_Z and
+              event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            # 按下 Ctrl+Z 撤销上一次删除
+            self.undo_delete_from_results()
         else:
             super().keyPressEvent(event)
     
@@ -1043,19 +1097,29 @@ class SearchDialog(QDialog):
         super().reject()
     
     def eventFilter(self, obj, event):
-        """事件过滤器，处理搜索框的按键事件"""
-        if obj is self.search_input and event.type() == event.Type.KeyPress:
-            # 处理向下箭头键，将焦点移到结果列表
-            if event.key() == Qt.Key.Key_Down:
-                if self.results_list.count() > 0:
-                    self.results_list.setFocus()
-                    self.results_list.setCurrentRow(0)
+        """事件过滤器，处理搜索框和结果列表的按键事件"""
+        if obj is self.search_input:
+            if event.type() == event.Type.KeyPress:
+                # 处理向下箭头键，将焦点移到结果列表
+                if event.key() == Qt.Key.Key_Down:
+                    if hasattr(self, 'results_list') and self.results_list.count() > 0:
+                        self.results_list.setFocus()
+                        self.results_list.setCurrentRow(0)
+                    return True
+                # 处理向上箭头键，如果搜索框有文本，则清空
+                elif event.key() == Qt.Key.Key_Up and self.search_input.text():
+                    self.search_input.clear()
+                    return True
+        elif obj is self.results_list and event.type() == event.Type.KeyPress:
+            # 结果列表聚焦时：Delete 直接删除，Ctrl+Z 撤销
+            if event.key() == Qt.Key.Key_Delete:
+                self.delete_selected_item()
                 return True
-            # 处理向上箭头键，如果搜索框有文本，则清空
-            elif event.key() == Qt.Key.Key_Up and self.search_input.text():
-                self.search_input.clear()
+            elif (event.key() == Qt.Key.Key_Z and
+                  event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+                self.undo_delete_from_results()
                 return True
-        
+
         return super().eventFilter(obj, event)
 
     def paste_selected(self):
